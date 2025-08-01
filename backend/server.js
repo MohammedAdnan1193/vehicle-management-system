@@ -1,7 +1,8 @@
 const express = require("express");
 const mysql = require("mysql2");
+
 const cors = require("cors");
-const bcrypt = require("bcrypt");
+// const bcrypt = require("bcrypt");
 const bodyParser = require("body-parser");
 const multer = require("multer");
 const path = require("path");
@@ -102,7 +103,7 @@ app.post(
       }
 
       // Hash password
-      const hashedPassword = await bcrypt.hash(password, 10);
+      // const hashedPassword = await bcrypt.hash(password, 10);
 
       const newUser = {
         name,
@@ -110,7 +111,7 @@ app.post(
         panNumber,
         dob,
         email,
-        password: hashedPassword,
+        password,
         address,
         serviceType,
         monthlyIncome,
@@ -139,8 +140,7 @@ app.post("/api/login", async (req, res) => {
     }
 
     const user = results[0];
-    const match = await bcrypt.compare(password, user.password);
-    if (!match) {
+    if (password !== user.password) { // Directly compare passwords
       return res.status(400).json({ message: "Invalid password" });
     }
 
@@ -156,25 +156,108 @@ app.post("/api/login", async (req, res) => {
   }
 });
 
-// Fetch user information by ID
-app.get("/api/user/:id", (req, res) => {
+
+
+app.get('/api/user/:id', (req, res) => {
   const userId = req.params.id;
 
-  // Query to fetch user details
-  const query = "SELECT * FROM users WHERE id = ?";
-  db.query(query, [userId], (err, results) => {
-    if (err) {
-      return res.status(500).json({ message: "Database error", error: err });
-    }
+  // Main user information query
+  const userQuery = `
+    SELECT name
+    FROM users WHERE id = ?`;
 
-    if (results.length > 0) {
-      const user = results[0];
-      return res.json(user);
-    } else {
-      return res.status(404).json({ message: "User not found" });
-    }
+  // Next payment amount and date query
+  const nextPaymentQuery = `
+    SELECT amount AS nextPaymentAmount, payment_date AS nextEmiDate
+    FROM payments 
+    WHERE user_id = ? 
+    ORDER BY payment_date DESC 
+    LIMIT 1`;
+
+  // Total outstanding amount query
+  const outstandingQuery = `
+    SELECT SUM(remaining_amount) AS totalOutstanding 
+    FROM emi_applications 
+    WHERE user_id = ? AND emi_status = 'Ongoing'`;
+
+  // Recent transactions query
+  const transactionQuery = `
+    SELECT amount, payment_date AS date, 'Paid' AS status
+    FROM payments
+    WHERE user_id = ? 
+    ORDER BY payment_date DESC
+    LIMIT 5`;
+
+  // Query to calculate payment history and missed payments
+  const creditScoreQuery = `
+    SELECT COUNT(*) AS onTimePayments, 
+           SUM(CASE WHEN next_payment < CURRENT_DATE THEN 1 ELSE 0 END) AS missedPayments
+    FROM payments 
+    WHERE user_id = ?`;
+
+  // Execute the queries in sequence
+  db.query(userQuery, [userId], (err, userResult) => {
+    if (err) return res.status(500).send(err);
+
+    if (userResult.length === 0) return res.status(404).send('User not found.');
+
+    const userInfo = userResult[0];
+
+    // Next payment details
+    db.query(nextPaymentQuery, [userId], (err, paymentResult) => {
+      if (err) return res.status(500).send(err);
+
+      if (paymentResult.length > 0) {
+        userInfo.nextPaymentAmount = paymentResult[0].nextPaymentAmount;
+        userInfo.nextEmiDate = paymentResult[0].nextEmiDate;
+      } else {
+        userInfo.nextPaymentAmount = 0;
+        userInfo.nextEmiDate = null;
+      }
+
+      // Outstanding amount
+      db.query(outstandingQuery, [userId], (err, outstandingResult) => {
+        if (err) return res.status(500).send(err);
+
+        userInfo.totalOutstanding = outstandingResult[0].totalOutstanding || 0;
+
+        // Recent transactions
+        db.query(transactionQuery, [userId], (err, transactionResult) => {
+          if (err) return res.status(500).send(err);
+
+          userInfo.recentTransactions = transactionResult;
+
+          // Calculate credit score
+          db.query(creditScoreQuery, [userId], (err, creditResult) => {
+            if (err) return res.status(500).send(err);
+
+            const creditData = creditResult[0];
+
+            // Example calculation (this can be adjusted)
+            const onTimePayments = creditData.onTimePayments || 0;
+            const missedPayments = creditData.missedPayments || 0;
+
+            // Calculate credit score
+            let creditScore = 700 + (onTimePayments * 10) - (missedPayments * 50);
+
+            // Adjust for the outstanding amount
+            const totalOutstanding = userInfo.totalOutstanding || 0;
+            creditScore -= totalOutstanding / 1000; // Deduct from the score based on outstanding balance
+
+            // Ensure credit score is within a valid range (300 to 850)
+            creditScore = Math.max(300, Math.min(850, creditScore));
+
+            userInfo.creditScore = creditScore;
+
+            res.json(userInfo);
+          });
+        });
+      });
+    });
   });
 });
+
+
 
 // Admin login route
 app.post("/api/Admin_Login", async (req, res) => {
@@ -189,10 +272,10 @@ app.post("/api/Admin_Login", async (req, res) => {
     }
 
     const admin = results[0];
-    const match = await bcrypt.compare(password, admin.password);
-    if (!match) {
+    if (password !== admin.password) { // Directly compare passwords
       return res.status(400).json({ message: "Invalid email or password" });
     }
+
 
     res.json({ message: "Login successful", role: admin.role });
   } catch (error) {
@@ -219,10 +302,9 @@ app.post(
     }
 
     try {
-      const hashedPassword = await bcrypt.hash(password, 10);
       const query =
         "INSERT INTO admin (email, password, role, priority) VALUES (?, ?, 'admin', 1)";
-      await db.promise().query(query, [email, hashedPassword]);
+      await db.promise().query(query, [email, password]); // Store plain password
       res.json({ message: "Admin created successfully" });
     } catch (error) {
       console.error(error);
@@ -306,50 +388,35 @@ const calculateEmi = (loanAmount, interestRate, tenure) => {
     (Math.pow(1 + monthlyRate, tenure) - 1);
   return emi.toFixed(2);
 };
-// Fetch all active loans
-app.get('/api/active-loans', (req, res) => {
-  const sql = `
-    SELECT e.id, e.loan_amount, e.emi_amount, e.tenure, e.interest_rate, e.application_status, e.emi_status,
-           u.name, u.mobileNumber, u.panNumber, u.dob, u.email, u.address, u.serviceType, u.monthlyIncome, 
-           u.addressProofFile, u.panFile, v.model_name, v.vehicle_id, v.mfd, v.price, v.brand 
-    FROM emi_applications e
-    JOIN users u ON e.user_id = u.id
-    JOIN vehicle v ON e.vehicle_id = v.vehicle_id
-    WHERE e.emi_status = 'Ongoing'`;
 
-  db.query(sql, (err, result) => {
+// Endpoint to fetch all active loans using stored procedure
+app.get('/api/active-loans', (req, res) => {
+  const query = `CALL get_all_active_loans();`; // Call the stored procedure
+  
+  db.query(query, (err, results) => {
     if (err) {
       console.error('Error fetching active loans:', err);
-      res.status(500).send('Error fetching active loans');
-    } else {
-      res.json(result);
+      return res.status(500).send('Error fetching active loans');
     }
+    // MySQL stored procedures return results in an array
+    res.json(results[0]);
   });
 });
 
-
-// Fetch active loans for a particular user by user ID
+// Endpoint to fetch active loans for a particular user by user ID using stored procedure
 app.get('/api/active-loans/:userId', (req, res) => {
   const userId = req.params.userId;
-  const sql = `
-    SELECT e.id, e.loan_amount, e.emi_amount, e.tenure, e.interest_rate, e.application_status, e.emi_status,
-           u.name, u.mobileNumber, u.panNumber, u.dob, u.email, u.address, u.serviceType, u.monthlyIncome, 
-           u.addressProofFile, u.panFile, v.model_name, v.vehicle_id, v.mfd, v.price, v.brand 
-    FROM emi_applications e
-    JOIN users u ON e.user_id = u.id
-    JOIN vehicle v ON e.vehicle_id = v.vehicle_id
-    WHERE e.emi_status = 'Ongoing' AND e.user_id = ?`;
-
-  db.query(sql, [userId], (err, result) => {
+  const query = `CALL get_active_loans(?);`; // Call the stored procedure with userId
+  
+  db.query(query, [userId], (err, results) => {
     if (err) {
       console.error('Error fetching active loans for user:', err);
-      res.status(500).send('Error fetching active loans for user');
-    } else {
-      res.json(result);
+      return res.status(500).send('Error fetching active loans for user');
     }
+    // MySQL stored procedures return results in an array
+    res.json(results[0]);
   });
 });
-
 
 // Endpoint to fetch vehicles
 app.get("/api/user-vehicles", (req, res) => {
@@ -516,115 +583,95 @@ app.get("/api/admin-details/:id", (req, res) => {
   });
 });
 
-// Fetch all loan details
+// Fetch all loan details using the stored procedure
 app.get('/api/loan-details', (req, res) => {
-  const sql = `
-    SELECT e.id, e.loan_amount, e.emi_amount, e.tenure, e.interest_rate, e.application_status, e.emi_status,
-           u.name, u.mobileNumber, u.panNumber, u.dob, u.email, u.address, u.serviceType, u.monthlyIncome, 
-           u.addressProofFile, u.panFile, v.model_name, v.vehicle_id, v.mfd, v.price, v.brand 
-    FROM emi_applications e
-    JOIN users u ON e.user_id = u.id
-    JOIN vehicle v ON e.vehicle_id = v.vehicle_id`;
-
-  db.query(sql, (err, result) => {
+  const query = `CALL get_loan_details();`; // Call the stored procedure
+  
+  db.query(query, (err, results) => {
     if (err) {
       console.error('Error fetching loan details:', err);
       res.status(500).send('Error fetching loan details');
     } else {
-      res.json(result);
+      // MySQL stored procedures return results in an array, so we need to access the first element
+      res.json(results[0]);
     }
   });
 });
 
 // Update loan application status (Approve/Reject)
-app.put('/api/loan-status/:id', (req, res) => {
+app.put("/api/loan-status/:id", (req, res) => {
   const { id } = req.params;
   const { status } = req.body;
 
   const sql = "UPDATE emi_applications SET application_status = ? WHERE id = ?";
-  
+
   db.query(sql, [status, id], (err, result) => {
     if (err) {
-      console.error('Error updating loan status:', err);
-      res.status(500).send('Error updating loan status');
+      console.error("Error updating loan status:", err);
+      res.status(500).send("Error updating loan status");
     } else {
-      res.send('Loan status updated successfully');
+      res.send("Loan status updated successfully");
     }
   });
 });
 
-// Endpoint to fetch EMI application details
+// Endpoint to fetch EMI application details using stored procedure
 app.get('/api/emi-details/:userId', (req, res) => {
   const userId = req.params.userId;
-  const query = `
-    SELECT 
-      e.id as application_id,
-      e.loan_amount,
-      e.emi_amount,
-      e.tenure,
-      e.interest_rate,
-      e.application_status,
-      e.emi_status,
-      v.model_name,
-      v.brand
-    FROM emi_applications e
-    JOIN vehicle v ON e.vehicle_id = v.vehicle_id
-    WHERE e.user_id = ? AND e.application_status = 'Approved'
-  `;
-
+  const query = `CALL get_emi_details(?);`; // Call the stored procedure with userId
+  
   db.query(query, [userId], (err, results) => {
     if (err) {
       console.error('Error fetching EMI details:', err);
       return res.status(500).json({ error: 'Database error' });
     }
-    res.json(results);
+    // MySQL stored procedures return results in an array
+    res.json(results[0]);
   });
 });
 
 // Endpoint to process EMI payment
-app.post('/api/process-payment', (req, res) => {
-  const {
-    emi_application_id,
-    user_id,
-    payment_amount,
-    payment_mode
-  } = req.body;
+app.post("/api/process-payment", (req, res) => {
+  const { emi_application_id, user_id, payment_amount, payment_mode } =
+    req.body;
 
   const payment = {
     emi_application_id,
     user_id,
     payment_amount,
     payment_mode,
-    payment_date: new Date(), 
-    status: 'Pending',
+    payment_date: new Date(),
+    status: "Pending",
     created_at: new Date(),
-    updated_at: new Date()
+    updated_at: new Date(),
   };
 
-  db.query('INSERT INTO payments SET ?', payment, (err, result) => {
+  db.query("INSERT INTO payments SET ?", payment, (err, result) => {
     if (err) {
-      console.error('Error processing payment:', err);
-      return res.status(500).json({ error: 'Payment processing failed' });
+      console.error("Error processing payment:", err);
+      return res.status(500).json({ error: "Payment processing failed" });
     }
 
     // Simulate payment processing
     setTimeout(() => {
       const paymentId = result.insertId;
-      const status = 'Success'; // In real-world, this would depend on payment gateway response
-      
+      const status = "Success"; // In real-world, this would depend on payment gateway response
+
       db.query(
-        'UPDATE payments SET status = ? WHERE payment_id = ?',
+        "UPDATE payments SET status = ? WHERE payment_id = ?",
         [status, paymentId],
         (updateErr) => {
           if (updateErr) {
-            console.error('Error updating payment status:', updateErr);
-            return res.status(500).json({ error: 'Payment status update failed' });
+            console.error("Error updating payment status:", updateErr);
+            return res
+              .status(500)
+              .json({ error: "Payment status update failed" });
           }
-          
-          res.json({ 
-            message: 'Payment processed successfully',
+
+          res.json({
+            message: "Payment processed successfully",
             payment_id: paymentId,
-            status: status
+            status: status,
           });
         }
       );
@@ -632,8 +679,256 @@ app.post('/api/process-payment', (req, res) => {
   });
 });
 
+// Route to fetch EMI applications
+app.get("/api/emi-applications/:userId", (req, res) => {
+  const userId = req.params.userId;
 
-// Start the server
+  const sql = `
+    SELECT e.id, e.loan_amount, e.emi_amount, e.tenure, e.interest_rate, e.application_status, e.emi_status,
+           e.loan_amount - IFNULL((SELECT SUM(amount) FROM payments WHERE emi_application_id = e.id), 0) AS remaining_amount,
+           (SELECT p.next_payment FROM payments p WHERE p.emi_application_id = e.id ORDER BY p.payment_date DESC LIMIT 1) AS next_payment_due
+    FROM emi_applications e
+    WHERE e.user_id = ? AND e.application_status = 'Approved'`;
+
+  db.query(sql, [userId], (err, result) => {
+    if (err) {
+      console.error("Error fetching EMI applications for user:", err);
+      res.status(500).send("Error fetching EMI applications for user");
+    } else {
+      res.json(result);
+    }
+  });
+});
+
+// Route to make a payment
+app.post("/api/payments", (req, res) => {
+  const { emi_application_id, user_id, amount } = req.body;
+
+  // Validate required parameters
+  if (!emi_application_id || !user_id || !amount) {
+    console.error("Missing required parameters:", req.body);
+    return res.status(400).json({ error: "Missing required parameters" });
+  }
+
+  // Query to retrieve the EMI application
+  const sqlGetEmi = `
+    SELECT e.id, e.loan_amount, e.emi_amount, e.tenure, e.interest_rate, e.application_status, e.emi_status,
+           e.loan_amount - IFNULL((SELECT SUM(amount) FROM payments WHERE emi_application_id = e.id), 0) AS remaining_amount,
+           (SELECT COUNT(*) FROM payments WHERE emi_application_id = e.id) AS payment_count
+    FROM emi_applications e
+    WHERE e.id = ? AND e.user_id = ? AND e.application_status = 'Approved' AND e.emi_status = 'Ongoing'`;
+
+  db.query(sqlGetEmi, [emi_application_id, user_id], (err, results) => {
+    if (err) {
+      console.error("Error retrieving EMI application:", err);
+      return res.status(500).json({ error: err.message });
+    }
+
+    // Check if any matching EMI application was found
+    if (results.length === 0) {
+      console.error("No matching EMI application found:", {
+        emi_application_id,
+        user_id,
+      });
+      return res.status(400).json({ error: "Invalid or inactive EMI application." });
+    }
+
+    const emi = results[0];
+    const paymentAmount = Math.min(amount, emi.remaining_amount);
+    const updatedRemainingAmount = emi.remaining_amount - paymentAmount;
+    const newEmiStatus = updatedRemainingAmount === 0 ? "Completed" : "Ongoing";
+
+    // Calculate the next payment date based on the number of previous payments
+    const nextPaymentDate = new Date();
+    const paymentCount = emi.payment_count; // Get the number of payments made so far
+    const daysToAdd = (paymentCount + 1) * 30; // Increment by 30 days for each payment
+    nextPaymentDate.setDate(nextPaymentDate.getDate() + daysToAdd);
+
+    // Insert the payment record
+    db.query(
+      "INSERT INTO payments (emi_application_id, user_id, amount, next_payment) VALUES (?, ?, ?, ?)",
+      [emi_application_id, user_id, paymentAmount, nextPaymentDate],
+      (err, paymentResult) => {
+        if (err) {
+          console.error("Error recording payment:", err);
+          return res.status(500).json({ error: err.message });
+        }
+
+        // Update the remaining amount and EMI status in the emi_applications table
+        db.query(
+          "UPDATE emi_applications SET remaining_amount = ?, emi_status = ?, updated_at = ? WHERE id = ?",
+          [updatedRemainingAmount, newEmiStatus, new Date(), emi_application_id],
+          (err) => {
+            if (err) {
+              console.error("Error updating EMI status:", err);
+              return res.status(500).json({ error: err.message });
+            }
+
+            // Respond with success message
+            res.json({ message: "Payment successful!", next_payment: nextPaymentDate });
+          }
+        );
+      }
+    );
+  });
+});
+
+
+// Get all loan applications
+app.get("/api/loan-requests", (req, res) => {
+  db.query("SELECT * FROM emi_applications", (error, rows) => {
+    if (error) {
+      console.error(error);
+      return res.status(500).json({ error: "Database error" });
+    }
+    res.json(rows);
+  });
+});
+
+// Get all loan payments for a specific user
+app.get("/api/loan-payments", (req, res) => {
+  const userId = req.query.userId; // Get userId from query params
+  db.query(
+    `SELECT p.*, e.*, v.model_name, v.brand 
+     FROM payments p 
+     JOIN emi_applications e ON p.emi_application_id = e.id 
+     JOIN vehicle v ON e.vehicle_id = v.vehicle_id 
+     WHERE p.user_id = ?`,
+    [userId],
+    (error, rows) => {
+      if (error) {
+        console.error(error);
+        return res.status(500).json({ error: "Database error" });
+      }
+      res.json(rows);
+    }
+  );
+});
+
+// Update loan application status (Approve/Reject)
+app.put("/api/loan-status/:id", (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  const sql = "UPDATE emi_applications SET application_status = ? WHERE id = ?";
+
+  db.query(sql, [status, id], (err, result) => {
+    if (err) {
+      console.error("Error updating loan status:", err);
+      return res.status(500).send("Error updating loan status");
+    }
+    res.send("Loan status updated successfully");
+  });
+});
+
+
+// Fetch approved EMI applications with user and EMI details
+app.get("/api/approved-emi-applications", (req, res) => {
+  const query = `
+      SELECT 
+    emi_applications.id AS application_id,
+    CAST(emi_applications.loan_amount AS DECIMAL(10, 2)) AS loan_amount,
+    CAST(emi_applications.emi_amount AS DECIMAL(10, 2)) AS emi_amount,
+    emi_applications.tenure,
+    emi_applications.interest_rate,
+    emi_applications.application_status,
+    emi_applications.emi_status,
+    CAST(emi_applications.remaining_amount AS DECIMAL(10, 2)) AS remaining_amount,
+    emi_applications.created_at,
+    emi_applications.updated_at,
+    users.id AS user_id,
+    users.name AS user_name,
+    users.email AS user_email,
+    users.mobileNumber AS user_mobile,
+    users.address AS user_address,
+    users.serviceType,
+    users.monthlyIncome,
+    payments.amount AS last_payment_amount,
+    payments.payment_date AS last_payment_date,
+    payments.next_payment AS next_payment_date
+FROM emi_applications
+JOIN users ON emi_applications.user_id = users.id
+LEFT JOIN payments ON emi_applications.id = payments.emi_application_id
+WHERE emi_applications.application_status = 'Approved'
+ORDER BY emi_applications.id;
+
+  `;
+
+  db.query(query, (error, results) => {
+    if (error) throw error;
+
+    // Formatting data for response
+    const formattedResults = results.reduce((acc, row) => {
+      const {
+        application_id,
+        loan_amount,
+        emi_amount,
+        tenure,
+        interest_rate,
+        application_status,
+        emi_status,
+        remaining_amount,
+        created_at,
+        updated_at,
+        user_id,
+        user_name,
+        user_email,
+        user_mobile,
+        user_address,
+        serviceType,
+        monthlyIncome,
+        last_payment_amount,
+        last_payment_date,
+        next_payment_date,
+      } = row;
+
+      // Create an application entry if it doesn't already exist
+      if (!acc[application_id]) {
+        acc[application_id] = {
+          application_id,
+          loan_amount,
+          emi_amount,
+          tenure,
+          interest_rate,
+          application_status,
+          emi_status,
+          remaining_amount,
+          created_at,
+          updated_at,
+          user: {
+            user_id,
+            user_name,
+            user_email,
+            user_mobile,
+            user_address,
+            serviceType,
+            monthlyIncome,
+          },
+          payments: [],
+        };
+      }
+
+      // Append payment details
+      acc[application_id].payments.push({
+        last_payment_amount,
+        last_payment_date,
+        next_payment_date,
+      });
+
+      return acc;
+    }, {});
+
+    res.json(Object.values(formattedResults));
+  });
+});
+
+
+
+
+
+
+
+
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
